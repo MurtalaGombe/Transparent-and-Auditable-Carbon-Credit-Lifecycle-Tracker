@@ -1,0 +1,511 @@
+# Transparent and auditable carbon credit lifecycle tracker on Stacks (Clarity)
+
+> Modular, dependency-free Clarity contracts. Each contract is self-contained, with clearly defined purpose, data structures, and justification. Cross-contract knowledge is via shared identifiers only (no direct calls).
+
+---
+
+## Contract 1: Roles and identity registry
+
+### Purpose
+- **Access control:** Register organizations and assign roles (project developer, validator, issuer, buyer, retiree).
+- **Trust anchors:** Store attestations for KYC/KYB and compliance proofs.
+- **Auditability:** Immutable role assignments with revocation trails.
+
+### Data structure
+- **Roles:** A fixed set: `project-developer`, `validator`, `issuer`, `buyer`, `retiree`, `admin`.
+- **Maps:**
+  - `orgs`: principal → { id, name, country, status }
+  - `org-roles`: { org-id, role } → { active, assigned-at, revoked-at? }
+  - `attestations`: { org-id, key } → { value, uri, added-at }
+- **Vars:**
+  - `next-org-id`: uint auto-increment
+  - `admins`: set/list of principals
+
+### Justification
+- **Separation of concerns:** Centralized role governance avoids coupling across business contracts.
+- **Compliance readiness:** Attestations support audit trails without exposing sensitive data (store references).
+- **Revocation safety:** Time-bounded role records allow historical review and rollback.
+
+### Clarity skeleton
+```clarity
+(define-data-var next-org-id uint u1)
+(define-data-var admins (list 10 principal) (list tx-sender))
+
+(define-map orgs principal
+  {id: uint, name: (string-utf8 64), country: (string-ascii 2), status: (string-ascii 16)})
+
+(define-map org-roles {org-id: uint, role: (string-ascii 24)}
+  {active: bool, assigned-at: uint, revoked-at: (optional uint)})
+
+(define-map attestations {org-id: uint, key: (string-ascii 32)}
+  {value: (string-utf8 128), uri: (optional (string-utf8 128)), added-at: uint})
+
+(define-public (register-org (name (string-utf8 64)) (country (string-ascii 2)))
+  (let ((id (var-get next-org-id)))
+    (begin
+      (asserts! (is-none (map-get? orgs tx-sender)) "already-registered")
+      (map-set orgs tx-sender {id: id, name: name, country: country, status: "active"})
+      (var-set next-org-id (+ id u1))
+      (ok id))))
+
+(define-public (assign-role (org-id uint) (role (string-ascii 24)))
+  (begin
+    (asserts! (contains (var-get admins) tx-sender) "not-admin")
+    (map-set org-roles {org-id: org-id, role: role}
+      {active: true, assigned-at: block-height, revoked-at: none})
+    (ok true)))
+
+(define-public (revoke-role (org-id uint) (role (string-ascii 24)))
+  (begin
+    (asserts! (contains (var-get admins) tx-sender) "not-admin")
+    (let ((rec (unwrap! (map-get? org-roles {org-id: org-id, role: role}) "no-role")))
+      (map-set org-roles {org-id: org-id, role: role}
+        {active: false, assigned-at: (get assigned-at rec), revoked-at: (some block-height)})
+      (ok true))))
+Contract 2: Project registry
+Purpose
+Canonical project records: Register carbon projects with metadata, methods, geographies.
+
+Lifecycle states: Draft, registered, approved, suspended, archived.
+
+Reference anchors: Hold URIs to documents (PDD, baselines, monitoring reports).
+
+Data structure
+Maps:
+
+projects: uint project-id → { owner, name, method, country, coords, uri, state }
+
+tags: { project-id, key } → { value }
+
+Vars:
+
+next-project-id: uint
+
+Justification
+Modularity: Decouples project identity from issuance, transfer, and retirement.
+
+Transparency: Publicly readable metadata enables external validation and analysis.
+
+Flexibility: Tags allow schema evolution without breaking storage.
+
+Clarity skeleton
+clarity
+(define-data-var next-project-id uint u1)
+(define-map projects uint
+  {owner: principal, name: (string-utf8 64), method: (string-ascii 32),
+   country: (string-ascii 2), coords: (string-utf8 64), uri: (string-utf8 128),
+   state: (string-ascii 16)})
+
+(define-map tags {project-id: uint, key: (string-ascii 32)}
+  {value: (string-utf8 64)})
+
+(define-public (create-project (name (string-utf8 64)) (method (string-ascii 32))
+                               (country (string-ascii 2)) (coords (string-utf8 64))
+                               (uri (string-utf8 128)))
+  (let ((pid (var-get next-project-id)))
+    (begin
+      (map-set projects pid {owner: tx-sender, name: name, method: method,
+                             country: country, coords: coords, uri: uri, state: "draft"})
+      (var-set next-project-id (+ pid u1))
+      (ok pid))))
+
+(define-public (set-project-state (project-id uint) (state (string-ascii 16)))
+  (let ((p (unwrap! (map-get? projects project-id) "no-project")))
+    (begin
+      (asserts! (is-eq (get owner p) tx-sender) "not-owner")
+      (map-set projects project-id (merge p {state: state}))
+      (ok true))))
+
+(define-public (set-tag (project-id uint) (key (string-ascii 32)) (value (string-utf8 64)))
+  (begin
+    (asserts! (is-some (map-get? projects project-id)) "no-project")
+    (map-set tags {project-id: project-id, key: key} {value: value})
+    (ok true)))
+Contract 3: Verification registry (oracle attestations)
+Purpose
+Record verifications: Store validator attestations for monitoring periods and methodologies.
+
+Neutral oracle slot: Avoid direct dependence on external systems; just record claims with URIs.
+
+Dispute hooks: Mark attestations as challenged/resolved.
+
+Data structure
+Maps:
+
+verifications: uint verification-id → { project-id, period-start, period-end, validator, uri, status, added-at }
+
+flags: verification-id → { challenged: bool, reason?, updated-at }
+
+Vars:
+
+next-verification-id: uint
+
+Justification
+Audit-first design: Ensure a verifiable trail of validator inputs independent of issuance.
+
+Dispute management: On-chain flags enable transparent process oversight.
+
+Oracle abstraction: Keeps the contract agnostic to off-chain data sources.
+
+Clarity skeleton
+clarity
+(define-data-var next-verification-id uint u1)
+
+(define-map verifications uint
+  {project-id: uint, period-start: uint, period-end: uint,
+   validator: principal, uri: (string-utf8 128),
+   status: (string-ascii 16), added-at: uint})
+
+(define-map flags uint
+  {challenged: bool, reason: (optional (string-utf8 64)), updated-at: uint})
+
+(define-public (add-verification (project-id uint) (pstart uint) (pend uint)
+                                 (uri (string-utf8 128)) (status (string-ascii 16)))
+  (let ((vid (var-get next-verification-id)))
+    (begin
+      (map-set verifications vid {project-id: project-id, period-start: pstart, period-end: pend,
+                                  validator: tx-sender, uri: uri, status: status, added-at: block-height})
+      (map-set flags vid {challenged: false, reason: none, updated-at: block-height})
+      (var-set next-verification-id (+ vid u1))
+      (ok vid))))
+
+(define-public (challenge-verification (verification-id uint) (reason (string-utf8 64)))
+  (let ((f (unwrap! (map-get? flags verification-id) "no-verification")))
+    (begin
+      (map-set flags verification-id {challenged: true, reason: (some reason), updated-at: block-height})
+      (ok true))))
+Contract 4: Issuance registry (batch creation)
+Purpose
+Mint record-only batches: Create issuance records for metric tons validated in a period.
+
+Batch attributes: Link to project-id and verification-id, quantity, vintage, URI.
+
+State machine: Pending → issued → canceled.
+
+Data structure
+Maps:
+
+batches: uint batch-id → { project-id, verification-id, quantity, vintage, issuer, state, uri, created-at }
+
+Vars:
+
+next-batch-id: uint
+
+Justification
+Clean separation: Issuance is distinct from tokenization/transfer, enabling different policies.
+
+Traceability: Batches are immutable anchors used by token contracts to materialize credits.
+
+Flexibility: Supports later reconciliation without token coupling.
+
+Clarity skeleton
+clarity
+(define-data-var next-batch-id uint u1)
+
+(define-map batches uint
+  {project-id: uint, verification-id: uint, quantity: uint, vintage: uint,
+   issuer: principal, state: (string-ascii 16), uri: (string-utf8 128), created-at: uint})
+
+(define-public (create-batch (project-id uint) (verification-id uint)
+                             (quantity uint) (vintage uint) (uri (string-utf8 128)))
+  (let ((bid (var-get next-batch-id)))
+    (begin
+      (map-set batches bid {project-id: project-id, verification-id: verification-id,
+                            quantity: quantity, vintage: vintage, issuer: tx-sender,
+                            state: "pending", uri: uri, created-at: block-height})
+      (var-set next-batch-id (+ bid u1))
+      (ok bid))))
+
+(define-public (set-batch-state (batch-id uint) (state (string-ascii 16)))
+  (let ((b (unwrap! (map-get? batches batch-id) "no-batch")))
+    (begin
+      (asserts! (is-eq (get issuer b) tx-sender) "not-issuer")
+      (map-set batches batch-id (merge b {state: state}))
+      (ok true))))
+Contract 5: Credit tokenization (non-fungible credits)
+Purpose
+Materialize credits: Mint NFTs representing discrete metric tons or parcels from batches.
+
+Provenance: Each token references batch-id and project-id.
+
+Lifecycle: issued → transferred → retired (final).
+
+Data structure
+Maps:
+
+tokens: uint token-id → { owner, batch-id, project-id, vintage, status, uri }
+
+index-by-owner: { owner, token-id } → true (for enumeration)
+
+Vars:
+
+next-token-id: uint
+
+Justification
+Granular accountability: NFTs enable per-ton transparency and retirement tracking.
+
+Neutrality: Does not call issuance; it only stores foreign identifiers to link provenance.
+
+Market readiness: Independent transfer logic allows integration with marketplaces.
+
+Clarity skeleton
+clarity
+(define-data-var next-token-id uint u1)
+
+(define-map tokens uint
+  {owner: principal, batch-id: uint, project-id: uint, vintage: uint,
+   status: (string-ascii 16), uri: (string-utf8 128)})
+
+(define-map index-by-owner {owner: principal, token-id: uint} bool)
+
+(define-public (mint (to principal) (batch-id uint) (project-id uint)
+                     (vintage uint) (uri (string-utf8 128)))
+  (let ((tid (var-get next-token-id)))
+    (begin
+      (map-set tokens tid {owner: to, batch-id: batch-id, project-id: project-id,
+                           vintage: vintage, status: "issued", uri: uri})
+      (map-set index-by-owner {owner: to, token-id: tid} true)
+      (var-set next-token-id (+ tid u1))
+      (ok tid))))
+
+(define-public (transfer (token-id uint) (to principal))
+  (let ((t (unwrap! (map-get? tokens token-id) "no-token")))
+    (begin
+      (asserts! (is-eq (get owner t) tx-sender) "not-owner")
+      (asserts! (is-eq (get status t) "issued") "not-transferable")
+      (map-delete index-by-owner {owner: (get owner t), token-id: token-id})
+      (map-set tokens token-id (merge t {owner: to}))
+      (map-set index-by-owner {owner: to, token-id: token-id} true)
+      (ok true))))
+
+(define-public (retire (token-id uint) (reason (string-utf8 64)))
+  (let ((t (unwrap! (map-get? tokens token-id) "no-token")))
+    (begin
+      (asserts! (is-eq (get owner t) tx-sender) "not-owner")
+      (asserts! (is-eq (get status t) "issued") "already-final")
+      (map-set tokens token-id (merge t {status: "retired"}))
+      (ok true))))
+Contract 6: Retirement registry
+Purpose
+Retirement records: Append-only ledger of retirements, including purpose, beneficiary, location, and evidence URI.
+
+Aggregation: Summaries per project, per owner, per vintage.
+
+Irreversibility: No delete or update on entries, only add.
+
+Data structure
+Maps:
+
+retirements: uint retirement-id → { token-id, owner, project-id, vintage, quantity, purpose, beneficiary, uri, retired-at }
+
+owner-sum: owner → total-retired
+
+project-sum: project-id → total-retired
+
+vintage-sum: vintage → total-retired
+
+Vars:
+
+next-retirement-id: uint
+
+Justification
+Clear separation: Even if the token has a status field, a standalone registry provides an auditable narrative.
+
+Reporting friendly: Precomputed aggregates enable fast queries without off-chain heavy lifting.
+
+Policy neutrality: Works regardless of the token’s internal retirement implementation.
+
+Clarity skeleton
+clarity
+(define-data-var next-retirement-id uint u1)
+
+(define-map retirements uint
+  {token-id: uint, owner: principal, project-id: uint, vintage: uint, quantity: uint,
+   purpose: (string-utf8 64), beneficiary: (string-utf8 64), uri: (string-utf8 128),
+   retired-at: uint})
+
+(define-map owner-sum principal uint)
+(define-map project-sum uint uint)
+(define-map vintage-sum uint uint)
+
+(define-public (record-retirement (token-id uint) (project-id uint) (vintage uint)
+                                  (quantity uint) (purpose (string-utf8 64))
+                                  (beneficiary (string-utf8 64)) (uri (string-utf8 128)))
+  (let ((rid (var-get next-retirement-id)))
+    (begin
+      (map-set retirements rid {token-id: token-id, owner: tx-sender, project-id: project-id,
+                                vintage: vintage, quantity: quantity, purpose: purpose,
+                                beneficiary: beneficiary, uri: uri, retired-at: block-height})
+      (map-set owner-sum tx-sender (+ (default-to u0 (map-get? owner-sum tx-sender)) quantity))
+      (map-set project-sum project-id (+ (default-to u0 (map-get? project-sum project-id)) quantity))
+      (map-set vintage-sum vintage (+ (default-to u0 (map-get? vintage-sum vintage)) quantity))
+      (var-set next-retirement-id (+ rid u1))
+      (ok rid))))
+Contract 7: Transfer ledger (optional standalone marketplace-neutral)
+Purpose
+Transfers ledger: Append-only record of token transfers including seller, buyer, price (optional), currency, URI.
+
+Compliance notes: Capture references to off-chain contracts, escrow IDs, or invoices.
+
+Price privacy: Allow optional price field to accommodate private trades while still logging counterparties.
+
+Data structure
+Maps:
+
+transfers: uint transfer-id → { token-id, from, to, price?, currency?, uri, transferred-at }
+
+owner-tx-index: { owner, transfer-id } → true
+
+Vars:
+
+next-transfer-id: uint
+
+Justification
+Audit enhancement: Even if tokens track owners, a dedicated ledger provides market transparency and analytics.
+
+Modularity: Works independently; you can use any marketplace and just write an event-like record here.
+
+Privacy by design: Optional price maintains flexibility.
+
+Clarity skeleton
+clarity
+(define-data-var next-transfer-id uint u1)
+
+(define-map transfers uint
+  {token-id: uint, from: principal, to: principal,
+   price: (optional uint), currency: (optional (string-ascii 8)),
+   uri: (string-utf8 128), transferred-at: uint})
+
+(define-map owner-tx-index {owner: principal, transfer-id: uint} bool)
+
+(define-public (record-transfer (token-id uint) (to principal)
+                                (price (optional uint)) (currency (optional (string-ascii 8)))
+                                (uri (string-utf8 128)))
+  (let ((tid (var-get next-transfer-id)))
+    (begin
+      (map-set transfers tid {token-id: token-id, from: tx-sender, to: to,
+                              price: price, currency: currency, uri: uri,
+                              transferred-at: block-height})
+      (map-set owner-tx-index {owner: tx-sender, transfer-id: tid} true)
+      (map-set owner-tx-index {owner: to, transfer-id: tid} true)
+      (var-set next-transfer-id (+ tid u1))
+      (ok tid))))
+Contract 8: Audit log (generic append-only journal)
+Purpose
+Unified trail: Append arbitrary audit entries referencing any entity (project-id, batch-id, token-id, org-id).
+
+Event proxy: Clarity lacks events, so this journal acts as a canonical event stream.
+
+Queryability: Filter by entity-type and entity-id for analytics.
+
+Data structure
+Maps:
+
+audit: uint audit-id → { actor, entity-type, entity-id, action, detail-uri, note, at }
+
+entity-index: { entity-type, entity-id, audit-id } → true
+
+Vars:
+
+next-audit-id: uint
+
+Justification
+Observability: Single place for external indexers to subscribe and reconstruct workflows.
+
+Decoupling: Any contract or user can write to the log without coupling logic.
+
+Minimalism: Stores references and notes, not bulky data.
+
+Clarity skeleton
+clarity
+(define-data-var next-audit-id uint u1)
+
+(define-map audit uint
+  {actor: principal, entity-type: (string-ascii 24), entity-id: uint,
+   action: (string-ascii 24), detail-uri: (string-utf8 128),
+   note: (optional (string-utf8 128)), at: uint})
+
+(define-map entity-index {entity-type: (string-ascii 24), entity-id: uint, audit-id: uint} bool)
+
+(define-public (append (entity-type (string-ascii 24)) (entity-id uint)
+                       (action (string-ascii 24)) (detail-uri (string-utf8 128))
+                       (note (optional (string-utf8 128))))
+  (let ((aid (var-get next-audit-id)))
+    (begin
+      (map-set audit aid {actor: tx-sender, entity-type: entity-type, entity-id: entity-id,
+                          action: action, detail-uri: detail-uri, note: note, at: block-height})
+      (map-set entity-index {entity-type: entity-type, entity-id: entity-id, audit-id: aid} true)
+      (var-set next-audit-id (+ aid u1))
+      (ok aid))))
+Interoperability patterns without dependencies
+Shared identifiers
+Project-id: Referenced across verification, issuance, tokens, retirement.
+
+Verification-id: Referenced by issuance.
+
+Batch-id: Referenced by tokens.
+
+Token-id: Referenced by transfers, retirement, and audit.
+
+URI references
+Evidence URIs: Point to IPFS, HTTPS storage, or certified registries for documents.
+
+Privacy controls: Optional fields allow redaction while preserving structural integrity.
+
+Read-only discovery
+Index functions: Each contract can expose read-only queries for pagination or filtering.
+
+External indexers: Off-chain services can aggregate data without contract calls.
+
+Suggested deployment order
+Roles and identity registry: Establish admins and organizations.
+
+Project registry: Register projects and states.
+
+Verification registry: Record validator attestations for monitoring periods.
+
+Issuance registry: Create issuance batches tied to verifications.
+
+Credit tokenization: Mint NFTs referencing batches and projects.
+
+Retirement registry: Record retirements with aggregates.
+
+Transfer ledger: Optional, to document trades and transfers.
+
+Audit log: Global event journal for observability.
+
+Notes for production hardening
+Role checks: Add optional role assertions in each contract via local allowlists (still no cross-contract calls).
+
+Rate limits: Consider basic spam protection via per-block or per-principal quotas.
+
+Enumerations: Provide read-only functions for list pagination (e.g., by owner or project).
+
+Upgradability: Use versioned contracts (v1, v2) with clear migration paths; keep storage keys stable.
+
+Data validation: Enforce schema constraints (e.g., ISO country codes, method enumerations) via ASCII-limited strings.
+
+Minimal read-only examples (to add per contract)
+clarity
+(define-read-only (get-project (project-id uint))
+  (ok (map-get? projects project-id)))
+
+(define-read-only (get-batch (batch-id uint))
+  (ok (map-get? batches batch-id)))
+
+(define-read-only (get-token (token-id uint))
+  (ok (map-get? tokens token-id)))
+
+(define-read-only (get-retirement (retirement-id uint))
+  (ok (map-get? retirements retirement-id)))
+
+(define-read-only (get-verification (verification-id uint))
+  (ok (map-get? verifications verification-id)))
+Quick rationale alignment with “Transparent and Auditable” goals
+End-to-end traceability: Every critical lifecycle step (project → verification → issuance → token → transfer → retirement) has its own immutable record.
+
+No hidden coupling: Contracts reference shared IDs only; no inter-contract calls ensure modularity and independent audits.
+
+Evidence-first design: URIs and attestations stored alongside IDs make third-party review straightforward.
+
+Finality of retirement: A dedicated registry and token status prevent double-counting and enable clear reporting.
